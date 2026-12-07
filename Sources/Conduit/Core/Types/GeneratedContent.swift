@@ -198,10 +198,11 @@ public struct GeneratedContent: Sendable, Equatable, Generable, CustomDebugStrin
     internal static func fromJSONValue(_ value: Any) throws -> GeneratedContent {
         if let dict = value as? [String: Any] {
             var properties: [String: GeneratedContent] = [:]
-            var keys: [String] = []
-            for (key, val) in dict {
-                properties[key] = try fromJSONValue(val)
-                keys.append(key)
+            let keys = dict.keys.sorted()
+            for key in keys {
+                if let val = dict[key] {
+                    properties[key] = try fromJSONValue(val)
+                }
             }
             return GeneratedContent(kind: .structure(properties: properties, orderedKeys: keys))
         } else if let array = value as? [Any] {
@@ -238,7 +239,10 @@ public struct GeneratedContent: Sendable, Equatable, Generable, CustomDebugStrin
     public var jsonString: String {
         do {
             let jsonValue = try toJSONValue()
-            let data = try JSONSerialization.data(withJSONObject: jsonValue, options: [.fragmentsAllowed])
+            let data = try JSONSerialization.data(
+                withJSONObject: jsonValue,
+                options: [.fragmentsAllowed, .sortedKeys]
+            )
             return String(data: data, encoding: .utf8) ?? "{}"
         } catch {
             return "{}"
