@@ -534,6 +534,166 @@ struct AnthropicToolParsingTests {
             #expect(argsString.contains("Hello World"))
         }
     }
+
+    // MARK: - Streaming Tool Use & MessageDelta Tests
+
+    @Suite("Streaming MessageDelta and Tool Calls")
+    struct StreamingMessageDeltaTests {
+
+        @Test("Decode message_delta without input_tokens in usage")
+        func decodeMessageDeltaWithoutInputTokens() async throws {
+            let provider = AnthropicProvider(apiKey: "sk-ant-test")
+            let json = """
+            {
+                "type": "message_delta",
+                "delta": {
+                    "stop_reason": "tool_use",
+                    "stop_sequence": null
+                },
+                "usage": {
+                    "output_tokens": 65
+                }
+            }
+            """
+            let event = try await provider.parseStreamEvent(from: Data(json.utf8))
+            guard case .messageDelta(let delta) = event else {
+                Issue.record("Expected message_delta event, got \(String(describing: event))")
+                return
+            }
+            #expect(delta.delta.stopReason == "tool_use")
+            #expect(delta.usage?.outputTokens == 65)
+            #expect(delta.usage?.inputTokens == nil)
+        }
+
+        @Test("Decode message_delta with null input_tokens and omitted usage")
+        func decodeMessageDeltaWithNullInputTokensAndOmittedUsage() async throws {
+            let provider = AnthropicProvider(apiKey: "sk-ant-test")
+            let nullInputJSON = """
+            {
+                "type": "message_delta",
+                "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                "usage": { "input_tokens": null, "output_tokens": 18 }
+            }
+            """
+            let event1 = try await provider.parseStreamEvent(from: Data(nullInputJSON.utf8))
+            guard case .messageDelta(let delta1) = event1 else {
+                Issue.record("Expected message_delta event for null input_tokens")
+                return
+            }
+            #expect(delta1.delta.stopReason == "end_turn")
+            #expect(delta1.usage?.inputTokens == nil)
+            #expect(delta1.usage?.outputTokens == 18)
+
+            let omittedUsageJSON = """
+            {
+                "type": "message_delta",
+                "delta": { "stop_reason": "max_tokens", "stop_sequence": null }
+            }
+            """
+            let event2 = try await provider.parseStreamEvent(from: Data(omittedUsageJSON.utf8))
+            guard case .messageDelta(let delta2) = event2 else {
+                Issue.record("Expected message_delta event for omitted usage")
+                return
+            }
+            #expect(delta2.delta.stopReason == "max_tokens")
+            #expect(delta2.usage == nil)
+        }
+
+        @Test("Streaming tool_use emits completedToolCalls and carries message_start input_tokens")
+        func streamingToolUseCarriesInputTokensFromMessageStart() async throws {
+            let provider = AnthropicProvider(apiKey: "sk-ant-test")
+            let ssePayloads = [
+                #"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":420,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}"#,
+                #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Check exile ontology entities."}}"#,
+                #"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}"#,
+                #"{"type":"content_block_stop","index":0}"#,
+                #"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01lookup","name":"lingo_run_read_query","input":{}}}"#,
+                #"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":"}}"#,
+                #"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"match $x sub entity;\"}"}}"#,
+                #"{"type":"content_block_stop","index":1}"#,
+                #"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":65}}"#,
+                #"{"type":"message_stop"}"#,
+            ]
+
+            var totalTokens = 0
+            var activeToolCalls: [Int: (id: String, name: String, jsonBuffer: String)] = [:]
+            var completedToolCalls: [Transcript.ToolCall] = []
+            var activeThinkingBlocks: [Int: AnthropicThinkingBlockState] = [:]
+            var inputTokensFromStart: Int?
+            var chunks: [GenerationChunk] = []
+
+            for payload in ssePayloads {
+                let parsed = try await provider.parseStreamEvent(from: Data(payload.utf8))
+                let event = try #require(parsed)
+                if let chunk = try await provider.processStreamEvent(
+                    event,
+                    startTime: Date(),
+                    totalTokens: &totalTokens,
+                    activeToolCalls: &activeToolCalls,
+                    completedToolCalls: &completedToolCalls,
+                    activeThinkingBlocks: &activeThinkingBlocks,
+                    inputTokensFromStart: &inputTokensFromStart
+                ) {
+                    chunks.append(chunk)
+                }
+            }
+
+            let completion = try #require(chunks.last)
+            #expect(completion.isComplete == true)
+            #expect(completion.finishReason == .toolCall)
+            #expect(completion.usage?.promptTokens == 420)
+            #expect(completion.usage?.completionTokens == 65)
+            let calls = try #require(completion.completedToolCalls)
+            #expect(calls.count == 1)
+            #expect(calls[0].id == "toolu_01lookup")
+            #expect(calls[0].toolName == "lingo_run_read_query")
+            #expect(calls[0].argumentsString.contains("match $x sub entity;"))
+        }
+
+        @Test("Streaming max_tokens stop without input_tokens surfaces .maxTokens finishReason")
+        func streamingMaxTokensWithoutInputTokens() async throws {
+            let provider = AnthropicProvider(apiKey: "sk-ant-test")
+            let ssePayloads = [
+                #"{"type":"message_start","message":{"id":"msg_2","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":310,"output_tokens":1}}}"#,
+                #"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                #"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Long thought..."}}"#,
+                #"{"type":"content_block_stop","index":0}"#,
+                #"{"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"output_tokens":1024}}"#,
+                #"{"type":"message_stop"}"#,
+            ]
+
+            var totalTokens = 0
+            var activeToolCalls: [Int: (id: String, name: String, jsonBuffer: String)] = [:]
+            var completedToolCalls: [Transcript.ToolCall] = []
+            var activeThinkingBlocks: [Int: AnthropicThinkingBlockState] = [:]
+            var inputTokensFromStart: Int?
+            var chunks: [GenerationChunk] = []
+
+            for payload in ssePayloads {
+                let parsed = try await provider.parseStreamEvent(from: Data(payload.utf8))
+                let event = try #require(parsed)
+                if let chunk = try await provider.processStreamEvent(
+                    event,
+                    startTime: Date(),
+                    totalTokens: &totalTokens,
+                    activeToolCalls: &activeToolCalls,
+                    completedToolCalls: &completedToolCalls,
+                    activeThinkingBlocks: &activeThinkingBlocks,
+                    inputTokensFromStart: &inputTokensFromStart
+                ) {
+                    chunks.append(chunk)
+                }
+            }
+
+            let completion = try #require(chunks.last)
+            #expect(completion.isComplete == true)
+            #expect(completion.finishReason == .maxTokens)
+            #expect(completion.usage?.promptTokens == 310)
+            #expect(completion.usage?.completionTokens == 1024)
+            #expect(completion.completedToolCalls == nil)
+        }
+    }
 }
 
 #endif // CONDUIT_TRAIT_ANTHROPIC

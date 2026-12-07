@@ -359,50 +359,79 @@ extension AnthropicProvider {
         // Thinking block accumulation state, by content block index.
         var activeThinkingBlocks: [Int: AnthropicThinkingBlockState] = [:]
 
+        // Input tokens carried from message_start (Anthropic's message_delta typically sends only output_tokens).
+        var inputTokensFromStart: Int?
+        var didEmitCompletion = false
+
         var sseParser = ServerSentEventParser()
+
+        func handleEvent(_ sseEvent: ServerSentEvent) throws -> Bool {
+            let jsonString = sseEvent.data
+
+            // Skip [DONE] marker
+            if jsonString == "[DONE]" { return true }
+
+            guard let eventData = jsonString.data(using: .utf8) else { return false }
+
+            // Issue 12.11: Parse event with error logging for diagnostics
+            do {
+                if let event = try parseStreamEvent(from: eventData) {
+                    if let chunk = try processStreamEvent(
+                        event,
+                        startTime: startTime,
+                        totalTokens: &totalTokens,
+                        activeToolCalls: &activeToolCalls,
+                        completedToolCalls: &completedToolCalls,
+                        activeThinkingBlocks: &activeThinkingBlocks,
+                        inputTokensFromStart: &inputTokensFromStart
+                    ) {
+                        if chunk.isComplete {
+                            didEmitCompletion = true
+                        }
+                        continuation.yield(chunk)
+                    }
+                }
+            } catch let error as AIError {
+                // Stream error events throw AIError - propagate to consumer
+                throw error
+            } catch {
+                // Issue 12.11: Log parsing errors at warning so API schema drift is visible.
+                logger.warning(
+                    "Failed to parse Anthropic stream event",
+                    metadata: ["error": .string("\(error)")]
+                )
+                // Continue processing - don't fail the stream for single event parse errors
+            }
+            return false
+        }
 
         sse: for try await line in bytes.lines {
             // Check for task cancellation at the start of each iteration
             try Task.checkCancellation()
 
             for event in sseParser.ingestLine(line) {
-                let jsonString = event.data
-
-                // Skip [DONE] marker
-                if jsonString == "[DONE]" { break sse }
-
-                guard let eventData = jsonString.data(using: .utf8) else { continue }
-
-                // Issue 12.11: Parse event with error logging for diagnostics
-                do {
-                    if let event = try parseStreamEvent(from: eventData) {
-                        if let chunk = try processStreamEvent(
-                            event,
-                            startTime: startTime,
-                            totalTokens: &totalTokens,
-                            activeToolCalls: &activeToolCalls,
-                            completedToolCalls: &completedToolCalls,
-                            activeThinkingBlocks: &activeThinkingBlocks
-                        ) {
-                            continuation.yield(chunk)
-                        }
-                    }
-                } catch let error as AIError {
-                    // Stream error events throw AIError - propagate to consumer
-                    throw error
-                } catch {
-                    // Issue 12.11: Log parsing errors for diagnostics
-                    logger.debug(
-                        "Failed to parse stream event",
-                        metadata: ["error": .string("\(error)")]
-                    )
-                    // Continue processing - don't fail the stream for single event parse errors
-                }
+                if try handleEvent(event) { break sse }
             }
         }
 
-        // Send final completion chunk
-        continuation.yield(GenerationChunk.completion(finishReason: .stop))
+        for event in sseParser.finish() {
+            if try handleEvent(event) { break }
+        }
+
+        // Send a fallback completion chunk only when message_delta did not already emit one.
+        // Flush any finalized tool calls here so they are never silently lost.
+        if !didEmitCompletion {
+            let fallbackCalls = completedToolCalls.isEmpty ? nil : completedToolCalls
+            let fallbackReason: FinishReason = fallbackCalls == nil ? .stop : .toolCall
+            continuation.yield(GenerationChunk(
+                text: "",
+                tokenCount: 0,
+                isComplete: true,
+                finishReason: fallbackReason,
+                timestamp: Date(),
+                completedToolCalls: fallbackCalls
+            ))
+        }
         continuation.finish()
     }
 
@@ -584,7 +613,36 @@ extension AnthropicProvider {
         completedToolCalls: inout [Transcript.ToolCall],
         activeThinkingBlocks: inout [Int: AnthropicThinkingBlockState]
     ) throws -> GenerationChunk? {
+        var inputTokensFromStart: Int?
+        return try processStreamEvent(
+            event,
+            startTime: startTime,
+            totalTokens: &totalTokens,
+            activeToolCalls: &activeToolCalls,
+            completedToolCalls: &completedToolCalls,
+            activeThinkingBlocks: &activeThinkingBlocks,
+            inputTokensFromStart: &inputTokensFromStart
+        )
+    }
+
+    internal func processStreamEvent(
+        _ event: AnthropicStreamEvent,
+        startTime: Date,
+        totalTokens: inout Int,
+        activeToolCalls: inout [Int: (id: String, name: String, jsonBuffer: String)],
+        completedToolCalls: inout [Transcript.ToolCall],
+        activeThinkingBlocks: inout [Int: AnthropicThinkingBlockState],
+        inputTokensFromStart: inout Int?
+    ) throws -> GenerationChunk? {
         switch event {
+        case .messageStart(let start):
+            if let usage = start.message.usage, let input = usage.inputTokens {
+                inputTokensFromStart = input
+                    + (usage.cacheCreationInputTokens ?? 0)
+                    + (usage.cacheReadInputTokens ?? 0)
+            }
+            return nil
+
         case .contentBlockStart(let start):
             if start.contentBlock.type == "thinking" {
                 activeThinkingBlocks[start.index] = AnthropicThinkingBlockState(
@@ -722,7 +780,9 @@ extension AnthropicProvider {
             // Finalize tool call if we have one at this index
             if let toolData = activeToolCalls.removeValue(forKey: stop.index) {
                 // Only create tool call if we have accumulated JSON
-                let jsonBuffer = toolData.jsonBuffer.isEmpty ? "{}" : toolData.jsonBuffer
+                let jsonBuffer = toolData.jsonBuffer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "{}"
+                    : toolData.jsonBuffer
                 do {
                     let toolCall = try Transcript.ToolCall(
                         id: toolData.id,
@@ -763,6 +823,18 @@ extension AnthropicProvider {
 
         case .messageDelta(let delta):
             // Final event with usage statistics, stop reason, and completed tool calls
+            let promptTokens = delta.usage?.inputTokens ?? inputTokensFromStart
+            let completionTokens = delta.usage?.outputTokens
+            let usage: UsageStats? = if promptTokens != nil || completionTokens != nil {
+                UsageStats(
+                    promptTokens: promptTokens ?? 0,
+                    completionTokens: completionTokens ?? 0
+                )
+            } else {
+                nil
+            }
+            let calls = completedToolCalls.isEmpty ? nil : completedToolCalls
+            completedToolCalls.removeAll()
             return GenerationChunk(
                 text: "",
                 tokenCount: 0,
@@ -773,11 +845,8 @@ extension AnthropicProvider {
                 isComplete: true,
                 finishReason: mapStreamStopReason(delta.delta.stopReason),
                 timestamp: Date(),
-                usage: UsageStats(
-                    promptTokens: delta.usage.inputTokens,
-                    completionTokens: delta.usage.outputTokens
-                ),
-                completedToolCalls: completedToolCalls.isEmpty ? nil : completedToolCalls
+                usage: usage,
+                completedToolCalls: calls
             )
 
         case .error(let streamError):

@@ -883,6 +883,44 @@ internal enum AnthropicStreamEvent: Sendable {
             /// Initial stop sequence (typically `null`).
             let stopSequence: String?
 
+            /// Initial usage statistics reported in `message_start` (carries `input_tokens`).
+            let usage: Usage?
+
+            init(
+                id: String,
+                type: String,
+                role: String,
+                content: [String],
+                model: String,
+                stopReason: String?,
+                stopSequence: String?,
+                usage: Usage? = nil
+            ) {
+                self.id = id
+                self.type = type
+                self.role = role
+                self.content = content
+                self.model = model
+                self.stopReason = stopReason
+                self.stopSequence = stopSequence
+                self.usage = usage
+            }
+
+            /// Initial token usage statistics carried on `message_start`.
+            struct Usage: Codable, Sendable {
+                let inputTokens: Int?
+                let outputTokens: Int?
+                let cacheCreationInputTokens: Int?
+                let cacheReadInputTokens: Int?
+
+                enum CodingKeys: String, CodingKey {
+                    case inputTokens = "input_tokens"
+                    case outputTokens = "output_tokens"
+                    case cacheCreationInputTokens = "cache_creation_input_tokens"
+                    case cacheReadInputTokens = "cache_read_input_tokens"
+                }
+            }
+
             // MARK: - Coding Keys
 
             enum CodingKeys: String, CodingKey {
@@ -893,6 +931,7 @@ internal enum AnthropicStreamEvent: Sendable {
                 case model
                 case stopReason = "stop_reason"
                 case stopSequence = "stop_sequence"
+                case usage
             }
         }
     }
@@ -1076,8 +1115,9 @@ internal enum AnthropicStreamEvent: Sendable {
         /// The delta containing stop information.
         let delta: Delta
 
-        /// Token usage statistics.
-        let usage: Usage
+        /// Token usage statistics (optional; Anthropic's streaming API typically sends only
+        /// `output_tokens` here while `input_tokens` arrives in `message_start`).
+        let usage: Usage?
 
         /// Delta containing stop reason information.
         struct Delta: Codable, Sendable {
@@ -1107,11 +1147,12 @@ internal enum AnthropicStreamEvent: Sendable {
         /// Token usage statistics from the streaming response.
         struct Usage: Codable, Sendable {
 
-            /// Number of tokens in the input prompt.
-            let inputTokens: Int
+            /// Number of tokens in the input prompt (optional; omitted or null in Anthropic's
+            /// standard `message_delta` events because `input_tokens` is sent in `message_start`).
+            let inputTokens: Int?
 
             /// Number of tokens in the generated output.
-            let outputTokens: Int
+            let outputTokens: Int?
 
             // MARK: - Coding Keys
 
